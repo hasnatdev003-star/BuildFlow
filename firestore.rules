@@ -1,0 +1,116 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function currentUser() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function isActive() {
+      return signedIn()
+        && currentUser().data.status == 'active';
+    }
+
+    function isAdmin() {
+      return isActive() && currentUser().data.role == 'admin';
+    }
+
+    function isDeveloper() {
+      return isActive() && currentUser().data.role == 'developer';
+    }
+
+    function isQa() {
+      return isActive() && currentUser().data.role == 'qa';
+    }
+
+    match /system/bootstrap {
+      allow read: if signedIn();
+      allow create: if signedIn()
+        && !exists(/databases/$(database)/documents/system/bootstrap)
+        && request.resource.data.adminUid == request.auth.uid;
+      allow update, delete: if false;
+    }
+
+    match /users/{userId} {
+      allow create: if signedIn()
+        && request.auth.uid == userId
+        && request.resource.data.keys().hasOnly([
+          'name', 'email', 'photoURL', 'role', 'status', 'createdAt', 'updatedAt'
+        ])
+        && (
+          (
+            request.resource.data.role == 'admin'
+            && request.resource.data.status == 'active'
+            && !exists(/databases/$(database)/documents/system/bootstrap)
+            && getAfter(/databases/$(database)/documents/system/bootstrap).data.adminUid == request.auth.uid
+          )
+          ||
+          (
+            request.resource.data.role == 'developer'
+            && request.resource.data.status == 'pending'
+          )
+        );
+
+      allow read: if signedIn() && (request.auth.uid == userId || isAdmin());
+
+      allow update: if isAdmin()
+        || (
+          signedIn()
+          && request.auth.uid == userId
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'name', 'photoURL', 'updatedAt'
+          ])
+        );
+
+      allow delete: if isAdmin() && request.auth.uid != userId;
+    }
+
+    match /apps/{appId} {
+      allow read: if isActive();
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /builds/{buildId} {
+      allow read: if isActive();
+
+      allow create: if (isAdmin() || isDeveloper())
+        && request.resource.data.uploadedByUid == request.auth.uid
+        && request.resource.data.qaStatus == 'pending'
+        && request.resource.data.buildType in ['debug', 'release']
+        && request.resource.data.releaseStage in [
+          'development', 'qa', 'release-ready', 'released', 'deprecated'
+        ]
+        && request.resource.data.versionCode is int
+        && request.resource.data.sourceType in ['link', 'cloudinary'];
+
+      allow update: if isAdmin()
+        || (
+          isDeveloper()
+          && resource.data.uploadedByUid == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'appId', 'appName', 'versionName', 'versionCode', 'buildType',
+            'downloadUrl', 'sourceType', 'cloudinaryPublicId',
+            'cloudinaryResourceType', 'cloudinaryVersion', 'fileName', 'fileSize',
+            'releaseNotes', 'issueRefs', 'updatedAt'
+          ])
+        )
+        || (
+          isQa()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'qaStatus', 'releaseStage', 'qaNotes', 'testedByUid',
+            'testedByName', 'testedAt', 'updatedAt'
+          ])
+          && request.resource.data.qaStatus in ['pending', 'testing', 'passed', 'failed']
+          && request.resource.data.releaseStage in [
+            'development', 'qa', 'release-ready', 'released', 'deprecated'
+          ]
+        );
+
+      allow delete: if isAdmin();
+    }
+  }
+}
